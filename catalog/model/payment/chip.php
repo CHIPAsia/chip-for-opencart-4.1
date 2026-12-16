@@ -860,7 +860,8 @@ return date('Y-m-d H:i:s', strtotime('+' . $offset . ' day', $timestamp));
 			curl_setopt($ch, CURLOPT_POSTFIELDS, $params);
 		}
 
-		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, 0);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+		curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
 		curl_setopt($ch, CURLOPT_FRESH_CONNECT, 1);
 		curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
