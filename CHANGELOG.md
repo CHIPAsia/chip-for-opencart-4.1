@@ -1,5 +1,10 @@
 == Changelog ==
 
+## [1.4.1] - 2026-12-16
+
+### Security
+- Gateway API requests now verify the TLS certificate of the remote host (`CURLOPT_SSL_VERIFYPEER` enabled and `CURLOPT_SSL_VERIFYHOST` pinned to 2).
+
 ## [1.4.0] - 2026-09-30
 
 ### Fixed
