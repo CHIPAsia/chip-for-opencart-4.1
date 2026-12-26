@@ -302,6 +302,13 @@ class Chip extends \Opencart\System\Engine\Controller {
 			return;
 		}
 
+		if (!$this->customer->isLogged()) {
+			$json['error'] = $this->language->get('error_payment_method');
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+			return;
+		}
+
 		$this->load->model('extension/chip/payment/chip');
 		$this->load->model('checkout/order');
 
@@ -523,8 +530,8 @@ class Chip extends \Opencart\System\Engine\Controller {
 		// The cart is gone by the time the callback fires.
 		$this->saveSubscriptionPlan((int)$this->session->data['order_id']);
 
-		// Get token data from database
-		$token_data = $this->model_extension_chip_payment_chip->getTokenByChipTokenId((int)$chip_token_id);
+		// Get token data from database, scoped to the logged-in customer
+		$token_data = $this->model_extension_chip_payment_chip->getToken((int)$this->customer->getId(), (int)$chip_token_id);
 
 		if (!$token_data || !isset($token_data['token_id'])) {
 			$json['error'] = $this->language->get('error_invalid_token');
@@ -558,45 +565,68 @@ class Chip extends \Opencart\System\Engine\Controller {
 		$purchase_json = file_get_contents('php://input');
 
 		if (openssl_verify( $purchase_json,  base64_decode($HTTP_X_SIGNATURE), $public_key, 'sha256WithRSAEncryption' ) != 1) {
-			/*
-			 * Refuse a forged signature with a REAL status.
-			 *
-			 * `$this->response->addHeader($this->request->server['SERVER_PROTOCOL']
-			 * . '/1.1 401 Unauthorized')` never reached the client: the header was
-			 * only QUEUED, and Response::output() is what sends it - the exit()
-			 * below returns before that, so a forged callback answered HTTP 200.
-			 * A webhook that answers 200 to a forged body tells the gateway the
-			 * delivery succeeded and stops it retrying.
-			 *
-			 * The status line is sent directly instead, before the exit. Note the
-			 * malformed '/1.1' spelling is NOT the problem here - PHP repairs
-			 * "HTTP/1.1/1.1 401 Unauthorized" into a correct 401; measured on this
-			 * stack, the queued-then-exit shape is what produced the 200.
-			 */
-			if (!headers_sent()) {
-				header('HTTP/1.1 401 Unauthorized', true, 401);
-			}
-
-			exit('Unauthorized');
+			$this->rejectCallback();
 		}
 
 		$purchase = json_decode($purchase_json, true);
 
-		if ($purchase['status'] != 'paid') {
+		if (!is_array($purchase)) {
+			$this->rejectCallback();
+		}
+
+		/*
+		 * X-Signature only proves CHIP signed the body. CHIP signs success
+		 * callbacks with one company-wide key pair, so a paid purchase made
+		 * under another brand would still verify with this store's public key.
+		 * Bind the payload to this store's brand and to the order named by the
+		 * callback URL before anything is written.
+		 */
+		$payload_brand = isset($purchase['brand_id']) && is_scalar($purchase['brand_id']) ? strtolower(trim((string)$purchase['brand_id'])) : '';
+		$store_brand   = strtolower(trim((string)$this->config->get('payment_chip_brand_id')));
+
+		if ($payload_brand !== '' && $store_brand !== '' && $payload_brand !== $store_brand) {
+			$this->rejectCallback();
+		}
+
+		$reference = isset($purchase['reference']) && is_scalar($purchase['reference']) ? (string)$purchase['reference'] : '';
+
+		if ($reference === '' || !preg_match('/^[0-9]+$/', $reference)) {
+			$this->rejectCallback();
+		}
+
+		$order_id = (int)$reference;
+
+		$callback_order_id = isset($this->request->get['order_id']) ? (int)$this->request->get['order_id'] : 0;
+
+		if ($callback_order_id > 0 && $callback_order_id !== $order_id) {
+			$this->rejectCallback();
+		}
+
+		if (!isset($purchase['status']) || $purchase['status'] != 'paid') {
 			exit;
 		}
 
-		$purchase_id = $purchase['id'];
+		$purchase_id = isset($purchase['id']) && is_scalar($purchase['id']) ? (string)$purchase['id'] : '';
+
+		if ($purchase_id === '') {
+			$this->rejectCallback();
+		}
 
 		$this->db->query("SELECT GET_LOCK('payment_chip_payment_$purchase_id', 15);");
 
-		$order_info = $this->model_checkout_order->getOrder($purchase['reference']);
-		if ($order_info['order_status_id'] != $this->config->get('payment_chip_paid_order_status_id')) {
-			$this->model_checkout_order->addHistory($purchase['reference'], $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_successful') . ' ' . $purchase_id, true);
-			$this->model_checkout_order->addHistory($purchase['reference'], $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_method') . strtoupper($purchase['transaction_data']['payment_method']));
+		$order_info = $this->model_checkout_order->getOrder($order_id);
 
-			if ($purchase['is_test'] == true) {
-				$this->model_checkout_order->addHistory($purchase['reference'], $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('test_mode_disclaimer'));
+		if (!$order_info) {
+			$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
+			exit;
+		}
+
+		if ($order_info['order_status_id'] != $this->config->get('payment_chip_paid_order_status_id')) {
+			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_successful') . ' ' . $purchase_id, true);
+			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_method') . strtoupper($purchase['transaction_data']['payment_method'] ?? ''));
+
+			if (!empty($purchase['is_test'])) {
+				$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('test_mode_disclaimer'));
 			}
 		}
 
@@ -642,19 +672,18 @@ class Chip extends \Opencart\System\Engine\Controller {
 		$this->model_extension_chip_payment_chip->setKeys($this->config->get('payment_chip_secret_key'), '');
 		$purchase = $this->model_extension_chip_payment_chip->getPurchase($purchase_id);
 
-		if ( !is_array($purchase) || !array_key_exists('id', $purchase) ) {
-			$json['error'] = print_r($purchase, true);
-
+		if ( !is_array($purchase) || !array_key_exists('id', $purchase) || (string)($purchase['reference'] ?? '') !== (string)$order_id ) {
 			if ($this->config->get('payment_chip_debug')) {
 				$this->log->write('CHIP API /purchase/'.$purchase_id. '/ failed for order #' . $order_id . '. Response Body: ' . json_encode($purchase));
 			}
 
 			$this->response->redirect($this->url->link('checkout/failure'));
+			return;
 		}
 
-		if ($purchase['status'] != 'paid') {
-			echo '<pre>' . print_r($purchase, true) . '</pre>';
-			exit;
+		if (($purchase['status'] ?? '') != 'paid') {
+			$this->response->redirect($this->url->link('checkout/failure'));
+			return;
 		}
 
 		$this->db->query("SELECT GET_LOCK('payment_chip_payment_$purchase_id', 15);");
@@ -695,6 +724,15 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		$order_id = (int)$this->request->get['order_id'];
 
+		/*
+		 * A cancel/failure redirect is a browser return, not a signed gateway
+		 * message. Only the checkout session that placed this order may apply
+		 * the merchant's cancel/fail behaviour to it.
+		 */
+		if (!isset($this->session->data['order_id']) || (int)$this->session->data['order_id'] !== $order_id) {
+			exit($this->language->get('invalid_redirect'));
+		}
+
 		// Load model and get report data
 		$this->load->model('extension/chip/payment/chip');
 		$report = $this->model_extension_chip_payment_chip->getReportByOrderId($order_id);
@@ -708,7 +746,30 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		$this->db->query("SELECT GET_LOCK('payment_chip_payment_$purchase_id', 15);");
 
+		$this->model_extension_chip_payment_chip->setKeys($this->config->get('payment_chip_secret_key'), '');
+		$purchase = $this->model_extension_chip_payment_chip->getPurchase($purchase_id);
+
 		$order_info = $this->model_checkout_order->getOrder($order_id);
+
+		$purchase_status = (is_array($purchase) && isset($purchase['status']))
+			? strtolower((string)$purchase['status'])
+			: '';
+
+		/*
+		 * Re-read the gateway purchase under the same lock as the paid callback.
+		 * Never cancel a paid/refunded purchase or overwrite an order already
+		 * marked paid.
+		 */
+		if (!$order_info
+			|| !is_array($purchase)
+			|| !array_key_exists('id', $purchase)
+			|| (string)($purchase['reference'] ?? '') !== (string)$order_id
+			|| (int)$order_info['order_status_id'] === (int)$this->config->get('payment_chip_paid_order_status_id')
+			|| in_array($purchase_status, ['paid', 'refunded'], true)) {
+			$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
+			exit($this->language->get('invalid_redirect'));
+		}
+
 		if ($order_info['order_status_id'] != $this->config->get('payment_chip_canceled_order_status_id')) {
 			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_canceled_order_status_id'), $this->language->get('payment_canceled') .' '. $purchase_id, true);
 		}
@@ -731,6 +792,15 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		$order_id = (int)$this->request->get['order_id'];
 
+		/*
+		 * A cancel/failure redirect is a browser return, not a signed gateway
+		 * message. Only the checkout session that placed this order may apply
+		 * the merchant's cancel/fail behaviour to it.
+		 */
+		if (!isset($this->session->data['order_id']) || (int)$this->session->data['order_id'] !== $order_id) {
+			exit($this->language->get('invalid_redirect'));
+		}
+
 		// Load model and get report data
 		$this->load->model('extension/chip/payment/chip');
 		$report = $this->model_extension_chip_payment_chip->getReportByOrderId($order_id);
@@ -744,7 +814,30 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		$this->db->query("SELECT GET_LOCK('payment_chip_payment_$purchase_id', 15);");
 
+		$this->model_extension_chip_payment_chip->setKeys($this->config->get('payment_chip_secret_key'), '');
+		$purchase = $this->model_extension_chip_payment_chip->getPurchase($purchase_id);
+
 		$order_info = $this->model_checkout_order->getOrder($order_id);
+
+		$purchase_status = (is_array($purchase) && isset($purchase['status']))
+			? strtolower((string)$purchase['status'])
+			: '';
+
+		/*
+		 * Re-read the gateway purchase under the same lock as the paid callback.
+		 * Never fail a paid/refunded purchase or overwrite an order already
+		 * marked paid.
+		 */
+		if (!$order_info
+			|| !is_array($purchase)
+			|| !array_key_exists('id', $purchase)
+			|| (string)($purchase['reference'] ?? '') !== (string)$order_id
+			|| (int)$order_info['order_status_id'] === (int)$this->config->get('payment_chip_paid_order_status_id')
+			|| in_array($purchase_status, ['paid', 'refunded'], true)) {
+			$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
+			exit($this->language->get('invalid_redirect'));
+		}
+
 		if ($order_info['order_status_id'] != $this->config->get('payment_chip_failed_order_status_id')) {
 			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_failed_order_status_id'), $this->language->get('payment_failed') .' '. $purchase_id, true);
 		}
@@ -755,6 +848,29 @@ class Chip extends \Opencart\System\Engine\Controller {
 		$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
 
 		$this->response->redirect($this->url->link('checkout/failure'));
+	}
+
+	/**
+	 * Refuse a callback that failed signature or binding checks with a REAL 401.
+	 *
+	 * `$this->response->addHeader($this->request->server['SERVER_PROTOCOL']
+	 * . '/1.1 401 Unauthorized')` never reached the client: the header was
+	 * only QUEUED, and Response::output() is what sends it - the exit()
+	 * below returns before that, so a rejected callback answered HTTP 200.
+	 * A webhook that answers 200 tells the gateway the delivery succeeded and
+	 * stops it retrying.
+	 *
+	 * The status line is sent directly instead, before the exit. Note the
+	 * malformed '/1.1' spelling is NOT the problem here - PHP repairs
+	 * "HTTP/1.1/1.1 401 Unauthorized" into a correct 401; measured on this
+	 * stack, the queued-then-exit shape is what produced the 200.
+	 */
+	private function rejectCallback(): void {
+		if (!headers_sent()) {
+			header('HTTP/1.1 401 Unauthorized', true, 401);
+		}
+
+		exit('Unauthorized');
 	}
 
 	private function saveToken(array $purchase, int $customer_id): void {

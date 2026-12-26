@@ -247,17 +247,6 @@ class Chip extends \Opencart\System\Engine\Model {
 		return $this->call('POST', "/purchases/{$purchase_id}/charge/", $params);
 	}
 
-	public function getTokenByChipTokenId(int $chip_token_id): ?array {
-		$query = $this->db->query("SELECT * FROM `" . DB_PREFIX . "chip_token` WHERE `chip_token_id` = " . (int)$chip_token_id);
-		
-		if ($query->num_rows) {
-			return $query->row;
-		}
-		
-		return null;
-	}
-
-
 	public function addReport(array $data): void {
 		$this->db->query("INSERT INTO `" . DB_PREFIX . "chip_report` 
 			(`customer_id`, `chip_id`, `order_id`, `status`, `amount`, `environment_type`, `date_added`) 

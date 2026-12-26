@@ -224,11 +224,29 @@ class Chip extends \Opencart\System\Engine\Controller {
 	}
 
 	public function install(): void {
+		$this->load->language('extension/chip/payment/chip');
+
+		if (!$this->user->hasPermission('modify', 'extension/chip/payment/chip')) {
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode(['error' => $this->language->get('error_permission')]));
+
+			return;
+		}
+
 		$this->load->model('extension/chip/payment/chip');
 		$this->model_extension_chip_payment_chip->install();
 	}
 
 	public function uninstall(): void {
+		$this->load->language('extension/chip/payment/chip');
+
+		if (!$this->user->hasPermission('modify', 'extension/chip/payment/chip')) {
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode(['error' => $this->language->get('error_permission')]));
+
+			return;
+		}
+
 		$this->load->model('extension/chip/payment/chip');
 		$this->model_extension_chip_payment_chip->uninstall();
 	}
