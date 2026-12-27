@@ -271,6 +271,19 @@ class Chip extends \Opencart\System\Engine\Model {
 		return null;
 	}
 
+	/**
+	 * Every purchase recorded for an order, newest first.
+	 *
+	 * A retried checkout or a subscription recovery can leave several
+	 * purchases pointing at the same order, and a status transition applies
+	 * to the whole order, so callers must inspect all of them.
+	 */
+	public function getReportsByOrderId(int $order_id): array {
+		$query = $this->db->query("SELECT * FROM `" . DB_PREFIX . "chip_report` WHERE `order_id` = " . (int)$order_id . " ORDER BY `date_added` DESC, `chip_report_id` DESC");
+
+		return $query->rows;
+	}
+
 	public function addToken(array $data): void {
 		$this->db->query("INSERT INTO `" . DB_PREFIX . "chip_token` 
 			(`customer_id`, `token_id`, `type`, `card_name`, `card_number`, `card_expire_month`, `card_expire_year`, `date_added`) 
@@ -854,6 +867,10 @@ return date('Y-m-d H:i:s', strtotime('+' . $offset . ' day', $timestamp));
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
 		curl_setopt($ch, CURLOPT_FRESH_CONNECT, 1);
 		curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+
+		// Never let a stalled gateway hold a caller (and its order lock) forever.
+		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+		curl_setopt($ch, CURLOPT_TIMEOUT, 30);
 
 		$response = curl_exec($ch);
 
