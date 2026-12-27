@@ -312,6 +312,18 @@ class Chip extends \Opencart\System\Engine\Controller {
 		$this->load->model('extension/chip/payment/chip');
 		$this->load->model('checkout/order');
 
+		// Get token data from database, scoped to the logged-in customer.
+		// Do this before creating the gateway purchase so an invalid or
+		// foreign token leaves no unused purchase, report, or plan behind.
+		$token_data = $this->model_extension_chip_payment_chip->getToken((int)$this->customer->getId(), (int)$chip_token_id);
+
+		if (!$token_data || !isset($token_data['token_id'])) {
+			$json['error'] = $this->language->get('error_invalid_token');
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+			return;
+		}
+
 		$order_info = $this->model_checkout_order->getOrder($this->session->data['order_id']);
 		$products = $this->model_checkout_order->getProducts($this->session->data['order_id']);
 
@@ -530,18 +542,8 @@ class Chip extends \Opencart\System\Engine\Controller {
 		// The cart is gone by the time the callback fires.
 		$this->saveSubscriptionPlan((int)$this->session->data['order_id']);
 
-		// Get token data from database, scoped to the logged-in customer
-		$token_data = $this->model_extension_chip_payment_chip->getToken((int)$this->customer->getId(), (int)$chip_token_id);
-
-		if (!$token_data || !isset($token_data['token_id'])) {
-			$json['error'] = $this->language->get('error_invalid_token');
-			$this->response->addHeader('Content-Type: application/json');
-			$this->response->setOutput(json_encode($json));
-			return;
-		} else {
-			// Charge the stored token
-			$charge_response = $this->model_extension_chip_payment_chip->chargeToken($chip_id, $token_data['token_id']);
-		}
+		// Charge the stored token (validated before the purchase was created).
+		$charge_response = $this->model_extension_chip_payment_chip->chargeToken($chip_id, $token_data['token_id']);
 
 		$json['redirect'] = $purchase['checkout_url'];
 
@@ -584,21 +586,31 @@ class Chip extends \Opencart\System\Engine\Controller {
 		$payload_brand = isset($purchase['brand_id']) && is_scalar($purchase['brand_id']) ? strtolower(trim((string)$purchase['brand_id'])) : '';
 		$store_brand   = strtolower(trim((string)$this->config->get('payment_chip_brand_id')));
 
-		if ($payload_brand !== '' && $store_brand !== '' && $payload_brand !== $store_brand) {
+		if ($payload_brand === '' || $store_brand === '' || $payload_brand !== $store_brand) {
 			$this->rejectCallback();
 		}
 
 		$reference = isset($purchase['reference']) && is_scalar($purchase['reference']) ? (string)$purchase['reference'] : '';
 
-		if ($reference === '' || !preg_match('/^[0-9]+$/', $reference)) {
+		if ($reference === '' || !preg_match('/^[0-9]+$/D', $reference)) {
 			$this->rejectCallback();
 		}
 
 		$order_id = (int)$reference;
 
-		$callback_order_id = isset($this->request->get['order_id']) ? (int)$this->request->get['order_id'] : 0;
+		$callback_order_id = null;
 
-		if ($callback_order_id > 0 && $callback_order_id !== $order_id) {
+		if (isset($this->request->get['order_id'])) {
+			$raw_callback_order_id = $this->request->get['order_id'];
+
+			if (!is_scalar($raw_callback_order_id) || !preg_match('/^[1-9][0-9]*$/D', (string)$raw_callback_order_id)) {
+				$this->rejectCallback();
+			}
+
+			$callback_order_id = (int)$raw_callback_order_id;
+		}
+
+		if ($callback_order_id !== null && $callback_order_id !== $order_id) {
 			$this->rejectCallback();
 		}
 
@@ -715,74 +727,29 @@ class Chip extends \Opencart\System\Engine\Controller {
 	}
 
 	public function cancel_redirect() {
-		$this->load->language('extension/chip/payment/chip');
-
-		// Get order_id from request parameter
-		if (!isset($this->request->get['order_id'])) {
-			exit($this->language->get('invalid_redirect'));
-		}
-
-		$order_id = (int)$this->request->get['order_id'];
-
-		/*
-		 * A cancel/failure redirect is a browser return, not a signed gateway
-		 * message. Only the checkout session that placed this order may apply
-		 * the merchant's cancel/fail behaviour to it.
-		 */
-		if (!isset($this->session->data['order_id']) || (int)$this->session->data['order_id'] !== $order_id) {
-			exit($this->language->get('invalid_redirect'));
-		}
-
-		// Load model and get report data
-		$this->load->model('extension/chip/payment/chip');
-		$report = $this->model_extension_chip_payment_chip->getReportByOrderId($order_id);
-
-		if (!$report) {
-			exit($this->language->get('invalid_redirect'));
-		}
-
-		$purchase_id = $report['chip_id'];
-		$this->load->model('checkout/order');
-
-		$this->db->query("SELECT GET_LOCK('payment_chip_payment_$purchase_id', 15);");
-
-		$this->model_extension_chip_payment_chip->setKeys($this->config->get('payment_chip_secret_key'), '');
-		$purchase = $this->model_extension_chip_payment_chip->getPurchase($purchase_id);
-
-		$order_info = $this->model_checkout_order->getOrder($order_id);
-
-		$purchase_status = (is_array($purchase) && isset($purchase['status']))
-			? strtolower((string)$purchase['status'])
-			: '';
-
-		/*
-		 * Re-read the gateway purchase under the same lock as the paid callback.
-		 * Never cancel a paid/refunded purchase or overwrite an order already
-		 * marked paid.
-		 */
-		if (!$order_info
-			|| !is_array($purchase)
-			|| !array_key_exists('id', $purchase)
-			|| (string)($purchase['reference'] ?? '') !== (string)$order_id
-			|| (int)$order_info['order_status_id'] === (int)$this->config->get('payment_chip_paid_order_status_id')
-			|| in_array($purchase_status, ['paid', 'refunded'], true)) {
-			$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
-			exit($this->language->get('invalid_redirect'));
-		}
-
-		if ($order_info['order_status_id'] != $this->config->get('payment_chip_canceled_order_status_id')) {
-			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_canceled_order_status_id'), $this->language->get('payment_canceled') .' '. $purchase_id, true);
-		}
-
-		// Update chip_report status to canceled
-		$this->model_extension_chip_payment_chip->updateReportStatus($purchase_id, 'canceled');
-
-		$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
-
-		$this->response->redirect($this->url->link('checkout/failure'));
+		$this->applyUnpaidRedirect(
+			'payment_canceled',
+			'payment_chip_canceled_order_status_id',
+			'canceled'
+		);
 	}
 
 	public function failure_redirect() {
+		$this->applyUnpaidRedirect(
+			'payment_failed',
+			'payment_chip_failed_order_status_id',
+			'failed'
+		);
+	}
+
+	/**
+	 * Apply a canceled/failed status after a browser redirect back from CHIP.
+	 *
+	 * Both redirect handlers share the same session, report, lock, and
+	 * gateway-state guards; only the status, language key, and report status
+	 * differ.
+	 */
+	private function applyUnpaidRedirect(string $language_key, string $status_config_key, string $report_status): void {
 		$this->load->language('extension/chip/payment/chip');
 
 		// Get order_id from request parameter
@@ -825,8 +792,8 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		/*
 		 * Re-read the gateway purchase under the same lock as the paid callback.
-		 * Never fail a paid/refunded purchase or overwrite an order already
-		 * marked paid.
+		 * Never cancel/fail a paid/refunded purchase or overwrite an order
+		 * already marked paid.
 		 */
 		if (!$order_info
 			|| !is_array($purchase)
@@ -838,12 +805,14 @@ class Chip extends \Opencart\System\Engine\Controller {
 			exit($this->language->get('invalid_redirect'));
 		}
 
-		if ($order_info['order_status_id'] != $this->config->get('payment_chip_failed_order_status_id')) {
-			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_failed_order_status_id'), $this->language->get('payment_failed') .' '. $purchase_id, true);
+		$status_id = $this->config->get($status_config_key);
+
+		if ($order_info['order_status_id'] != $status_id) {
+			$this->model_checkout_order->addHistory($order_id, $status_id, $this->language->get($language_key) .' '. $purchase_id, true);
 		}
 
-		// Update chip_report status to failed
-		$this->model_extension_chip_payment_chip->updateReportStatus($purchase_id, 'failed');
+		// Update chip_report status to canceled/failed
+		$this->model_extension_chip_payment_chip->updateReportStatus($purchase_id, $report_status);
 
 		$this->db->query("SELECT RELEASE_LOCK('payment_chip_payment_$purchase_id');");
 

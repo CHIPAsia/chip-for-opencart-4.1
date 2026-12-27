@@ -579,17 +579,21 @@ class Chip extends \Opencart\System\Engine\Controller {
 			return;
 		}
 
-		$this->db->query("SELECT GET_LOCK('payment_chip_add_card_$purchase_id', 15);");
+		// Verify the purchase belongs to the logged-in customer before taking
+		// the lock, comparing the reference as a string like the payment flow.
+		$reference = isset($purchase['reference']) && is_scalar($purchase['reference'])
+			? (string)$purchase['reference']
+			: '';
+		$customer_id = (int)$this->customer->getId();
 
-		// Get customer ID from reference (we used customer_id as reference)
-		$customer_id = (int)$purchase['reference'];
-
-		if ($customer_id !== (int)$this->customer->getId()) {
+		if ($reference === '' || $reference !== (string)$customer_id) {
 			unset($this->session->data['chip_add_card_purchase_id']);
 
 			$this->response->redirect($this->url->link('account/payment_method', 'language=' . $this->config->get('config_language') . '&customer_token=' . $this->session->data['customer_token'], true));
 			return;
 		}
+
+		$this->db->query("SELECT GET_LOCK('payment_chip_add_card_$purchase_id', 15);");
 
 		// Save token if available
 		if (isset($purchase['is_recurring_token']) && $purchase['is_recurring_token'] === true) {
