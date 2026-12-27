@@ -424,7 +424,7 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 	private function addOrderHistory($store, int $order_id, $order_status_id, string $comment, bool $notify = false): void {
 		$order_status_id = (int)$order_status_id;
 
-		if (!$order_status_id) {
+		if (!$order_status_id || $order_id <= 0) {
 			return;
 		}
 
