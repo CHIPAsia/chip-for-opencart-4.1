@@ -194,14 +194,19 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		$json = [];
 
+		if (!$this->customer->isLogged() || !isset($this->request->get['customer_token']) || !isset($this->session->data['customer_token']) || ($this->request->get['customer_token'] != $this->session->data['customer_token'])) {
+			$json['error'] = $this->language->get('error_logged');
+
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+
+			return;
+		}
+
 		if (isset($this->request->get['chip_token_id'])) {
 			$chip_token_id = (int)$this->request->get['chip_token_id'];
 		} else {
 			$chip_token_id = 0;
-		}
-
-		if (!$this->customer->isLogged()) {
-			$json['error'] = $this->language->get('error_logged');
 		}
 
 		$this->load->model('extension/chip/payment/chip');
@@ -242,6 +247,13 @@ class Chip extends \Opencart\System\Engine\Controller {
 	 */
 	public function recover_with_new_card(): void {
 		$this->load->language('extension/chip/account/chip');
+
+		if (!$this->customer->isLogged() || !isset($this->request->get['customer_token']) || !isset($this->session->data['customer_token']) || ($this->request->get['customer_token'] != $this->session->data['customer_token'])) {
+			$this->session->data['redirect'] = $this->url->link('account/payment_method', 'language=' . $this->config->get('config_language'));
+
+			$this->response->redirect($this->url->link('account/login', 'language=' . $this->config->get('config_language'), true));
+		}
+
 		$this->load->model('extension/chip/payment/chip');
 		$this->load->model('account/customer');
 
@@ -337,8 +349,13 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		$json = [];
 
-		if (!$this->customer->isLogged()) {
+		if (!$this->customer->isLogged() || !isset($this->request->get['customer_token']) || !isset($this->session->data['customer_token']) || ($this->request->get['customer_token'] != $this->session->data['customer_token'])) {
 			$json['error'] = $this->language->get('error_logged');
+
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode($json));
+
+			return;
 		}
 
 		$chip_subscription_id = isset($this->request->post['chip_subscription_id'])
@@ -526,7 +543,7 @@ class Chip extends \Opencart\System\Engine\Controller {
 	 * Success redirect for adding payment method
 	 */
 	public function success_add_card(): void {
-		if (!isset($this->request->get['customer_token']) || !isset($this->session->data['customer_token']) || ($this->request->get['customer_token'] != $this->session->data['customer_token'])) {
+		if (!$this->customer->isLogged() || !isset($this->request->get['customer_token']) || !isset($this->session->data['customer_token']) || ($this->request->get['customer_token'] != $this->session->data['customer_token'])) {
 			$this->response->redirect($this->url->link('account/login', 'language=' . $this->config->get('config_language'), true));
 			return;
 		}
@@ -562,10 +579,21 @@ class Chip extends \Opencart\System\Engine\Controller {
 			return;
 		}
 
-		$this->db->query("SELECT GET_LOCK('payment_chip_add_card_$purchase_id', 15);");
+		// Verify the purchase belongs to the logged-in customer before taking
+		// the lock, comparing the reference as a string like the payment flow.
+		$reference = isset($purchase['reference']) && is_scalar($purchase['reference'])
+			? (string)$purchase['reference']
+			: '';
+		$customer_id = (int)$this->customer->getId();
 
-		// Get customer ID from reference (we used customer_id as reference)
-		$customer_id = $purchase['reference'];
+		if ($reference === '' || $reference !== (string)$customer_id) {
+			unset($this->session->data['chip_add_card_purchase_id']);
+
+			$this->response->redirect($this->url->link('account/payment_method', 'language=' . $this->config->get('config_language') . '&customer_token=' . $this->session->data['customer_token'], true));
+			return;
+		}
+
+		$this->db->query("SELECT GET_LOCK('payment_chip_add_card_$purchase_id', 15);");
 
 		// Save token if available
 		if (isset($purchase['is_recurring_token']) && $purchase['is_recurring_token'] === true) {

@@ -224,13 +224,43 @@ class Chip extends \Opencart\System\Engine\Controller {
 	}
 
 	public function install(): void {
+		$this->load->language('extension/chip/payment/chip');
+
+		if (!$this->hasModifyPermission()) {
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode(['error' => $this->language->get('error_permission')]));
+
+			return;
+		}
+
 		$this->load->model('extension/chip/payment/chip');
 		$this->model_extension_chip_payment_chip->install();
 	}
 
 	public function uninstall(): void {
+		$this->load->language('extension/chip/payment/chip');
+
+		if (!$this->hasModifyPermission()) {
+			$this->response->addHeader('Content-Type: application/json');
+			$this->response->setOutput(json_encode(['error' => $this->language->get('error_permission')]));
+
+			return;
+		}
+
 		$this->load->model('extension/chip/payment/chip');
 		$this->model_extension_chip_payment_chip->uninstall();
+	}
+
+	/**
+	 * Core grants `modify` on our own route in the database right before
+	 * calling install(), but User has already loaded its permission set for
+	 * this request, so hasPermission() still reports false on a fresh install.
+	 * Accept the extension-list permission core checks for installing and
+	 * uninstalling payment extensions as well. Access-only still fails.
+	 */
+	private function hasModifyPermission(): bool {
+		return $this->user->hasPermission('modify', 'extension/chip/payment/chip')
+			|| $this->user->hasPermission('modify', 'extension/payment');
 	}
 
 	private function configure_general_public_key(): bool {

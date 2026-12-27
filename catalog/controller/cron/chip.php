@@ -128,6 +128,14 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 			$subscription['order_id'] = $order_id;
 
+			/*
+			 * The shared per-order lock is taken inside addOrderHistory(),
+			 * just around the history write - not around the whole
+			 * chargeSubscription() call. A gateway charge can block for tens
+			 * of seconds and a paid callback only waits 15s for this lock
+			 * before answering 503, so holding it across the network request
+			 * pushed callbacks onto CHIP's retry schedule.
+			 */
 			if ($this->chargeSubscription($subscription, $store)) {
 				$done++;
 			}
@@ -278,16 +286,17 @@ class Chip extends \Opencart\System\Engine\Controller {
 			 * Logged against the order's CURRENT status, not a paid or failed
 			 * one: a pending charge has resolved to neither, and flipping the
 			 * order either way would misreport it to the merchant.
+			 *
+			 * The status is read under the same order lock as the write so a
+			 * callback that lands in between cannot leave the order reverted
+			 * to the stale status the cron read.
 			 */
-			$this->load->model('checkout/order');
-
-			$order_info = $this->model_checkout_order->getOrder($subscription['order_id']);
-
-			$order_status_id = isset($order_info['order_status_id']) ? (int)$order_info['order_status_id'] : 0;
-
-			if ($order_status_id) {
-				$this->addOrderHistory($store, (int)$subscription['order_id'], $order_status_id, $this->language->get('text_renewal_pending'), false);
-			}
+			$this->addOrderHistoryCurrentStatus(
+				$store,
+				(int)$subscription['order_id'],
+				$this->language->get('text_renewal_pending'),
+				false
+			);
 
 			return false;
 		}
@@ -400,14 +409,77 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 	 * The renewal order created by core's cron belongs to a different store
 	 * instance than the one this controller runs in, so the history has to be
 	 * written through that instance's model.
+	 *
+	 * The write is serialized with the paid callback and redirects through the
+	 * shared per-order lock, but only for the write itself: the gateway charge
+	 * that precedes it runs unlocked so a slow charge cannot make the callback
+	 * time out and answer 503.
+	 *
+	 * If the lock cannot be acquired in time the write still happens, unlocked.
+	 * By this point the gateway charge has already run and the plan may have
+	 * advanced; a renewal order has no success_callback that could repair a
+	 * dropped history entry, so the write is never skipped, and the timeout is
+	 * logged for reconciliation.
 	 */
 	private function addOrderHistory($store, int $order_id, $order_status_id, string $comment, bool $notify = false): void {
 		$order_status_id = (int)$order_status_id;
 
-		if (!$order_status_id) {
+		if (!$order_status_id || $order_id <= 0) {
 			return;
 		}
 
+		if (!$this->acquireOrderLock($order_id)) {
+			$this->log->write('CHIP renewal: order lock for order #' . $order_id . ' timed out; writing status ' . $order_status_id . ' history without the lock. Comment: ' . $comment);
+
+			$this->writeOrderHistory($store, $order_id, $order_status_id, $comment, $notify);
+
+			return;
+		}
+
+		try {
+			$this->writeOrderHistory($store, $order_id, $order_status_id, $comment, $notify);
+		} finally {
+			$this->releaseOrderLock($order_id);
+		}
+	}
+
+	/**
+	 * Add a history note against whatever status the order currently has.
+	 *
+	 * Reads and writes under the shared per-order lock, so a callback that
+	 * changes the order status cannot race the read and be overwritten with
+	 * the stale value. If the lock times out, the read and write still happen
+	 * unlocked and the timeout is logged: a renewal status note is too
+	 * important to drop after the plan has already moved on.
+	 */
+	private function addOrderHistoryCurrentStatus($store, int $order_id, string $comment, bool $notify = false): void {
+		if ($order_id <= 0) {
+			return;
+		}
+
+		$locked = $this->acquireOrderLock($order_id);
+
+		if (!$locked) {
+			$this->log->write('CHIP renewal: order lock for order #' . $order_id . ' timed out; writing current-status history without the lock. Comment: ' . $comment);
+		}
+
+		try {
+			$this->load->model('checkout/order');
+
+			$order_info = $this->model_checkout_order->getOrder($order_id);
+			$order_status_id = isset($order_info['order_status_id']) ? (int)$order_info['order_status_id'] : 0;
+
+			if ($order_status_id) {
+				$this->writeOrderHistory($store, $order_id, $order_status_id, $comment, $notify);
+			}
+		} finally {
+			if ($locked) {
+				$this->releaseOrderLock($order_id);
+			}
+		}
+	}
+
+	private function writeOrderHistory($store, int $order_id, int $order_status_id, string $comment, bool $notify): void {
 		if ($store && isset($store->model_checkout_order)) {
 			$store->model_checkout_order->addHistory($order_id, $order_status_id, $comment, $notify);
 
@@ -417,6 +489,30 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 		$this->load->model('checkout/order');
 
 		$this->model_checkout_order->addHistory($order_id, $order_status_id, $comment, $notify);
+	}
+
+	/**
+	 * Acquire the per-order lock shared with the callback and redirect
+	 * handlers. Order id 0 has no lock to take and no order row to protect.
+	 */
+	private function acquireOrderLock(int $order_id): bool {
+		if ($order_id <= 0) {
+			return false;
+		}
+
+		$lock = 'payment_chip_order_' . $order_id;
+
+		$acquired = $this->db->query("SELECT GET_LOCK('" . $lock . "', 15) AS acquired");
+
+		return isset($acquired->row['acquired']) && (int)$acquired->row['acquired'] === 1;
+	}
+
+	private function releaseOrderLock(int $order_id): void {
+		if ($order_id <= 0) {
+			return;
+		}
+
+		$this->db->query("SELECT RELEASE_LOCK('payment_chip_order_" . $order_id . "');");
 	}
 
 	/**

@@ -247,17 +247,6 @@ class Chip extends \Opencart\System\Engine\Model {
 		return $this->call('POST', "/purchases/{$purchase_id}/charge/", $params);
 	}
 
-	public function getTokenByChipTokenId(int $chip_token_id): ?array {
-		$query = $this->db->query("SELECT * FROM `" . DB_PREFIX . "chip_token` WHERE `chip_token_id` = " . (int)$chip_token_id);
-		
-		if ($query->num_rows) {
-			return $query->row;
-		}
-		
-		return null;
-	}
-
-
 	public function addReport(array $data): void {
 		$this->db->query("INSERT INTO `" . DB_PREFIX . "chip_report` 
 			(`customer_id`, `chip_id`, `order_id`, `status`, `amount`, `environment_type`, `date_added`) 
@@ -280,6 +269,19 @@ class Chip extends \Opencart\System\Engine\Model {
 		}
 		
 		return null;
+	}
+
+	/**
+	 * Every purchase recorded for an order, newest first.
+	 *
+	 * A retried checkout or a subscription recovery can leave several
+	 * purchases pointing at the same order, and a status transition applies
+	 * to the whole order, so callers must inspect all of them.
+	 */
+	public function getReportsByOrderId(int $order_id): array {
+		$query = $this->db->query("SELECT * FROM `" . DB_PREFIX . "chip_report` WHERE `order_id` = " . (int)$order_id . " ORDER BY `date_added` DESC, `chip_report_id` DESC");
+
+		return $query->rows;
 	}
 
 	public function addToken(array $data): void {
@@ -865,6 +867,10 @@ return date('Y-m-d H:i:s', strtotime('+' . $offset . ' day', $timestamp));
 		curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
 		curl_setopt($ch, CURLOPT_FRESH_CONNECT, 1);
 		curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
+
+		// Never let a stalled gateway hold a caller (and its order lock) forever.
+		curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+		curl_setopt($ch, CURLOPT_TIMEOUT, 30);
 
 		$response = curl_exec($ch);
 
