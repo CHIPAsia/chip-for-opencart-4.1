@@ -1,5 +1,19 @@
 == Changelog ==
 
+## [1.4.2] - 2026-12-26
+
+### Security
+- Stored-card updates now require the token to belong to the current customer and order; a foreign or invalid token is rejected before any CHIP purchase, report row, or subscription plan is created.
+- Card-update callbacks require a matching non-empty brand ID, reject malformed callback order IDs, and bind the redirect/callback flow to the order and payment method.
+- Paid, success, cancel, and failure paths share a per-order MySQL lock, check whether the lock was acquired (callback returns HTTP 503 on lock timeout), and protect paid/complete/refunded local orders. Cancel/failure only proceed after every purchase on the order is confirmed unpaid via the gateway.
+- Renewal cron takes the shared order lock; if the lock times out it logs and still writes the renewal history so a charged renewal never loses its status update.
+- Gateway requests now apply connect/read timeouts.
+
+### Fixed
+- Admin install/uninstall accepts `modify` on either the extension path or `extension/payment`, so fresh installs and core uninstalls do not leave tables behind.
+- Cancel/failure redirects no longer send `invalid_redirect` for a fresh status-0 order when paid/refunded statuses were never configured.
+- `success_redirect()` guards optional transaction fields on PHP 8 and skips order-history writes for order ID 0.
+
 ## [1.4.1] - 2026-12-16
 
 ### Security
