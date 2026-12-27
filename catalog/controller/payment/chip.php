@@ -745,9 +745,9 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 		if ($order_info['order_status_id'] != $this->config->get('payment_chip_paid_order_status_id')) {
 			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_successful') .' '. $purchase_id, true);
-			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_method') . strtoupper($purchase['transaction_data']['payment_method']));
+			$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('payment_method') . strtoupper($purchase['transaction_data']['payment_method'] ?? ''));
 
-			if ($purchase['is_test'] == true) {
+			if (!empty($purchase['is_test'])) {
 				$this->model_checkout_order->addHistory($order_id, $this->config->get('payment_chip_paid_order_status_id'), $this->language->get('test_mode_disclaimer'));
 			}
 		}
@@ -908,13 +908,22 @@ class Chip extends \Opencart\System\Engine\Controller {
 	 * refunded status.
 	 */
 	private function isProtectedLocalOrderStatus(int $order_status_id): bool {
-		$protected = [
-			(int)$this->config->get('payment_chip_paid_order_status_id'),
-			(int)$this->config->get('payment_chip_refunded_order_status_id'),
-		];
+		$protected = [];
+
+		foreach (['payment_chip_paid_order_status_id', 'payment_chip_refunded_order_status_id'] as $config_key) {
+			$status_id = (int)$this->config->get($config_key);
+
+			if ($status_id > 0) {
+				$protected[] = $status_id;
+			}
+		}
 
 		foreach ((array)$this->config->get('config_complete_status') as $complete_status_id) {
-			$protected[] = (int)$complete_status_id;
+			$complete_status_id = (int)$complete_status_id;
+
+			if ($complete_status_id > 0) {
+				$protected[] = $complete_status_id;
+			}
 		}
 
 		return in_array($order_status_id, $protected, true);

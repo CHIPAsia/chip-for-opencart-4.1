@@ -128,8 +128,30 @@ class Chip extends \Opencart\System\Engine\Controller {
 
 			$subscription['order_id'] = $order_id;
 
+			/*
+			 * Renewal success/failure history changes the order, so serialize
+			 * it with the paid callback and redirects that use the shared
+			 * per-order lock. Without this, a late paid callback for the same
+			 * order can race the cron's order-history write.
+			 */
+			$order_lock = null;
+
+			if ($order_id > 0) {
+				$order_lock     = 'payment_chip_order_' . $order_id;
+				$order_acquired = $this->db->query("SELECT GET_LOCK('" . $order_lock . "', 15) AS acquired");
+
+				if (!isset($order_acquired->row['acquired']) || (int)$order_acquired->row['acquired'] !== 1) {
+					$this->db->query("SELECT RELEASE_LOCK('" . $lock . "');");
+					continue;
+				}
+			}
+
 			if ($this->chargeSubscription($subscription, $store)) {
 				$done++;
+			}
+
+			if ($order_lock !== null) {
+				$this->db->query("SELECT RELEASE_LOCK('" . $order_lock . "');");
 			}
 
 			$this->db->query("SELECT RELEASE_LOCK('" . $lock . "');");
