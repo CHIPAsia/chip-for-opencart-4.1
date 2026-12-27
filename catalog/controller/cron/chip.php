@@ -414,6 +414,12 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 	 * shared per-order lock, but only for the write itself: the gateway charge
 	 * that precedes it runs unlocked so a slow charge cannot make the callback
 	 * time out and answer 503.
+	 *
+	 * If the lock cannot be acquired in time the write still happens, unlocked.
+	 * By this point the gateway charge has already run and the plan may have
+	 * advanced; a renewal order has no success_callback that could repair a
+	 * dropped history entry, so the write is never skipped, and the timeout is
+	 * logged for reconciliation.
 	 */
 	private function addOrderHistory($store, int $order_id, $order_status_id, string $comment, bool $notify = false): void {
 		$order_status_id = (int)$order_status_id;
@@ -423,6 +429,10 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 		}
 
 		if (!$this->acquireOrderLock($order_id)) {
+			$this->log->write('CHIP renewal: order lock for order #' . $order_id . ' timed out; writing status ' . $order_status_id . ' history without the lock. Comment: ' . $comment);
+
+			$this->writeOrderHistory($store, $order_id, $order_status_id, $comment, $notify);
+
 			return;
 		}
 
@@ -438,11 +448,19 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 	 *
 	 * Reads and writes under the shared per-order lock, so a callback that
 	 * changes the order status cannot race the read and be overwritten with
-	 * the stale value.
+	 * the stale value. If the lock times out, the read and write still happen
+	 * unlocked and the timeout is logged: a renewal status note is too
+	 * important to drop after the plan has already moved on.
 	 */
 	private function addOrderHistoryCurrentStatus($store, int $order_id, string $comment, bool $notify = false): void {
-		if ($order_id <= 0 || !$this->acquireOrderLock($order_id)) {
+		if ($order_id <= 0) {
 			return;
+		}
+
+		$locked = $this->acquireOrderLock($order_id);
+
+		if (!$locked) {
+			$this->log->write('CHIP renewal: order lock for order #' . $order_id . ' timed out; writing current-status history without the lock. Comment: ' . $comment);
 		}
 
 		try {
@@ -455,7 +473,9 @@ $next_retry = $this->model_extension_chip_payment_chip->nextRetryAt($due_date, $
 				$this->writeOrderHistory($store, $order_id, $order_status_id, $comment, $notify);
 			}
 		} finally {
-			$this->releaseOrderLock($order_id);
+			if ($locked) {
+				$this->releaseOrderLock($order_id);
+			}
 		}
 	}
 
